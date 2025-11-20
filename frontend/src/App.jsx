@@ -123,21 +123,8 @@ function App() {
   const canvasRef = useRef(null);
   const spanishContainerRef = useRef(null);
   const englishContainerRef = useRef(null);
-  const partialResponsesRef = useRef({});
-  const processedResponsesRef = useRef({});
-  const processedItemsRef = useRef({});
+  const responseBufferRef = useRef('');
   const responseInFlightRef = useRef(false);
-  const pendingAudioCountRef = useRef(0);
-  const hasSpeechRef = useRef(false);
-  const lastSpanishChunkRef = useRef('');
-  const lastEnglishChunkRef = useRef('');
-  const listeningRef = useRef(isListening);
-  const sessionRefreshTimeoutRef = useRef(null);
-
-  useEffect(() => {
-    debugLog('isListening ->', isListening);
-    listeningRef.current = isListening;
-  }, [isListening]);
 
   useEffect(() => {
     debugLog('Status ->', status);
@@ -231,21 +218,6 @@ function App() {
     draw();
   }, [stopWaveform]);
 
-  const clearSessionRefreshTimer = useCallback(() => {
-    if (sessionRefreshTimeoutRef.current) {
-      clearTimeout(sessionRefreshTimeoutRef.current);
-      sessionRefreshTimeoutRef.current = null;
-    }
-  }, []);
-
-  const planSessionRefresh = useCallback((expiresAtSeconds, cb) => {
-    clearSessionRefreshTimer();
-    const expiresMs = (expiresAtSeconds || 0) * 1000;
-    const defaultDelay = 55 * 1000;
-    const delay = Math.max((expiresMs ? expiresMs - Date.now() - 5000 : defaultDelay), 15 * 1000);
-    sessionRefreshTimeoutRef.current = setTimeout(cb, delay);
-  }, [clearSessionRefreshTimer]);
-
   const fetchRealtimeSession = useCallback(async () => {
     const response = await fetch('/api/realtime-session');
     let payload = {};
@@ -291,20 +263,21 @@ function App() {
       return;
     }
 
-    if (payload.partial && !hasSpeechRef.current) {
-      return;
-    }
-
-    if (spanish && spanish !== lastSpanishChunkRef.current) {
-      lastSpanishChunkRef.current = spanish;
-      setSpanishText(spanish);
+    setSpanishText((prev) => {
+      if (prev === spanish) {
+        return prev;
+      }
       setSpanishTicker((tick) => tick + 1);
-    }
-    if (english && english !== lastEnglishChunkRef.current) {
-      lastEnglishChunkRef.current = english;
-      setEnglishText(english);
+      return spanish;
+    });
+
+    setEnglishText((prev) => {
+      if (prev === english) {
+        return prev;
+      }
       setEnglishTicker((tick) => tick + 1);
-    }
+      return english;
+    });
   }, []);
 
   const parseAndApplyContent = useCallback((textPayload) => {
@@ -322,11 +295,7 @@ function App() {
   }, [updateBilingualState]);
 
   const requestRealtimeResponse = useCallback(() => {
-    if (!listeningRef.current || responseInFlightRef.current) {
-      return;
-    }
-
-    if (pendingAudioCountRef.current <= 0) {
+    if (!isListening || responseInFlightRef.current) {
       return;
     }
 
@@ -335,8 +304,9 @@ function App() {
       return;
     }
 
-    pendingAudioCountRef.current -= 1;
     debugLog('requestRealtimeResponse');
+    responseBufferRef.current = '';
+    responseInFlightRef.current = true;
     channel.send(JSON.stringify({
       type: 'response.create',
       response: {
@@ -344,8 +314,7 @@ function App() {
         instructions: `${BILINGUAL_PROMPT}\nAlways include both spanishText (ES-MX) and englishText (EN-US) even when translating.`,
       },
     }));
-    responseInFlightRef.current = true;
-  }, []);
+  }, [isListening]);
 
   const handleRealtimeMessage = useCallback((data) => {
     try {
@@ -353,121 +322,69 @@ function App() {
       debugLog('Realtime event', event.type, event);
 
       if (event.type === 'input_audio_buffer.speech_started') {
-        hasSpeechRef.current = true;
+        setStatus('Heard speech…');
         return;
       }
 
       if (event.type === 'input_audio_buffer.committed') {
-        pendingAudioCountRef.current += 1;
+        setStatus('Translating phrase…');
         requestRealtimeResponse();
         return;
       }
 
       if (event.type === 'response.content_part.added' && event.part) {
-        const id = event.response_id || event.response?.id || 'default';
         const chunk = extractOutputText([{ content: [event.part] }]);
-        if (!chunk) {
-          return;
-        }
-        const partial = partialResponsesRef.current[id] || '';
-        const nextValue = partial + chunk;
-        partialResponsesRef.current[id] = nextValue;
-
-        const maybePayload = tryParseBilingualPayload(nextValue);
-        if (maybePayload && hasSpeechRef.current) {
-          updateBilingualState(maybePayload);
+        if (chunk) {
+          responseBufferRef.current += chunk;
         }
         return;
       }
 
       if (event.type === 'response.text.delta') {
-        const id = event.response_id || event.response?.id || 'default';
-        const partial = partialResponsesRef.current[id] || '';
-        const nextValue = partial + (event.delta || '');
-        partialResponsesRef.current[id] = nextValue;
+        responseBufferRef.current += event.delta || '';
+        return;
+      }
 
-        const maybePayload = tryParseBilingualPayload(nextValue);
-        if (maybePayload && hasSpeechRef.current) {
-          updateBilingualState(maybePayload);
+      if (event.type === 'response.output_item.added' && event.item) {
+        const textBlob = extractOutputText([event.item]);
+        if (textBlob) {
+          responseBufferRef.current += textBlob;
+        }
+        return;
+      }
+
+      if (event.type === 'conversation.item.created' && event.item) {
+        const textBlob = extractOutputText([event.item]);
+        if (textBlob) {
+          responseBufferRef.current += textBlob;
         }
         return;
       }
 
       if (event.type === 'response.done') {
-        const id = event.response?.id || event.response_id || 'default';
-        if (processedResponsesRef.current[id]) {
-          delete processedResponsesRef.current[id];
-          return;
-        }
-
         const responseOutput = event.response?.output || [];
         const textBlob = responseOutput.length
           ? extractOutputText(responseOutput)
-          : partialResponsesRef.current[id];
-        delete partialResponsesRef.current[id];
-
-        if (hasSpeechRef.current) {
-          parseAndApplyContent(textBlob);
-        }
-        hasSpeechRef.current = false;
+          : responseBufferRef.current;
+        responseBufferRef.current = '';
         responseInFlightRef.current = false;
-        requestRealtimeResponse();
-        return;
-      }
-
-      if (event.type === 'response.output_item.added') {
-        const item = event.item;
-        if (!item || (item.role && item.role !== 'assistant')) {
-          return;
-        }
-        const itemId = item.id || `${event.response_id || 'resp'}-${event.output_index}`;
-        if (itemId && processedItemsRef.current[itemId]) {
-          return;
-        }
-        if (itemId) {
-          processedItemsRef.current[itemId] = true;
-        }
-        const textBlob = extractOutputText([item]);
-        if (textBlob && hasSpeechRef.current) {
+        if (textBlob) {
           parseAndApplyContent(textBlob);
-          hasSpeechRef.current = false;
         }
-        return;
-      }
-
-      if (event.type === 'conversation.item.created') {
-        const item = event.item;
-        if (!item || (item.role && item.role !== 'assistant')) {
-          return;
-        }
-        const itemId = item.id || event.event_id;
-        if (itemId && processedItemsRef.current[itemId]) {
-          return;
-        }
-        if (itemId) {
-          processedItemsRef.current[itemId] = true;
-        }
-        const textBlob = extractOutputText([item]);
-        if (textBlob && hasSpeechRef.current) {
-          parseAndApplyContent(textBlob);
-          hasSpeechRef.current = false;
-        }
+        setStatus('Listening');
         return;
       }
 
       if (event.type === 'response.error' || event.type === 'error') {
-        const message = event.error?.message || 'Realtime session error';
+        responseBufferRef.current = '';
         responseInFlightRef.current = false;
-        if (!message.toLowerCase().includes('already has an active response')) {
-          requestRealtimeResponse();
-        }
-        throw new Error(message);
+        throw new Error(event.error?.message || 'Realtime session error');
       }
     } catch (err) {
       console.error('Realtime message error', err);
       setError(err.message || 'Could not parse realtime message');
     }
-  }, [parseAndApplyContent, requestRealtimeResponse, updateBilingualState]);
+  }, [parseAndApplyContent, requestRealtimeResponse]);
 
   const sendSessionBootstrap = useCallback(() => {
     const channel = dataChannelRef.current;
@@ -505,24 +422,17 @@ function App() {
     debugLog('stopListening invoked');
     cleanupConnection();
     stopWaveform();
-    clearSessionRefreshTimer();
 
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
     }
 
-    partialResponsesRef.current = {};
-    lastSpanishChunkRef.current = '';
-    lastEnglishChunkRef.current = '';
-    hasSpeechRef.current = false;
+    responseBufferRef.current = '';
     responseInFlightRef.current = false;
-    pendingAudioCountRef.current = 0;
-    processedItemsRef.current = {};
-    processedResponsesRef.current = {};
     setIsListening(false);
     setStatus('Stopped');
-  }, [cleanupConnection, clearSessionRefreshTimer, stopWaveform]);
+  }, [cleanupConnection, stopWaveform]);
 
   const connectWithSession = useCallback(async (session, stream) => {
     if (!stream) {
@@ -589,31 +499,6 @@ function App() {
     debugLog('Received answer');
   }, [cleanupConnection, handleRealtimeMessage, sendSessionBootstrap, stopListening]);
 
-  const refreshRealtimeSession = useCallback(async () => {
-    if (!listeningRef.current) {
-      return;
-    }
-
-    const stream = mediaStreamRef.current;
-    if (!stream) {
-      return;
-    }
-
-    try {
-      debugLog('Refreshing realtime session');
-      setStatus('Refreshing session…');
-      const session = await fetchRealtimeSession();
-      await connectWithSession(session, stream);
-      hasSpeechRef.current = false;
-      planSessionRefresh(session.expires_at, refreshRealtimeSession);
-      setStatus('Listening');
-    } catch (err) {
-      console.error('Failed to refresh realtime session', err);
-      setError('Realtime session expired. Please restart listening.');
-      stopListening();
-    }
-  }, [connectWithSession, fetchRealtimeSession, planSessionRefresh, stopListening]);
-
   const startListening = useCallback(async () => {
     if (isListening) {
       return;
@@ -622,7 +507,7 @@ function App() {
     setError('');
     setSpanishText('');
     setEnglishText('');
-    hasSpeechRef.current = false;
+    responseBufferRef.current = '';
 
     try {
       debugLog('Starting listening');
@@ -640,13 +525,13 @@ function App() {
       setIsListening(true);
       debugLog('Connecting session', session.id);
       await connectWithSession(session, stream);
-      planSessionRefresh(session.expires_at, refreshRealtimeSession);
+      setStatus('Listening');
     } catch (err) {
       console.error('Failed to start listening', err);
       setError(err.message || 'Failed to start listening');
       stopListening();
     }
-  }, [connectWithSession, fetchRealtimeSession, isListening, planSessionRefresh, refreshRealtimeSession, startWaveform, stopListening]);
+  }, [connectWithSession, fetchRealtimeSession, isListening, startWaveform, stopListening]);
 
   useEffect(() => () => {
     stopListening();

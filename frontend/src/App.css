@@ -104,7 +104,7 @@
 
 .panel-body {
   flex: 1;
-  font-size: clamp(1.4rem, 3.2vw, 3rem);
+  font-size: clamp(0.75rem, 1.6vw, 1.5rem);
   line-height: 1.25;
   font-weight: 600;
   margin-top: 0.75rem;
@@ -138,7 +138,7 @@
 }
 
 .placeholder {
-  font-size: clamp(2rem, 4vw, 3rem);
+  font-size: clamp(1rem, 2vw, 1.5rem);
   opacity: 0.35;
 }
 
@@ -192,7 +192,7 @@
   }
 
   .panel-body {
-    font-size: clamp(1.2rem, 5vw, 2.6rem);
+    font-size: clamp(0.9rem, 3.5vw, 1.6rem);
   }
 }
 
