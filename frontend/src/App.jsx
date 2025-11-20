@@ -127,6 +127,7 @@ function App() {
   const processedResponsesRef = useRef({});
   const processedItemsRef = useRef({});
   const responseInFlightRef = useRef(false);
+  const pendingAudioCountRef = useRef(0);
   const hasSpeechRef = useRef(false);
   const lastSpanishChunkRef = useRef('');
   const lastEnglishChunkRef = useRef('');
@@ -325,11 +326,16 @@ function App() {
       return;
     }
 
+    if (pendingAudioCountRef.current <= 0) {
+      return;
+    }
+
     const channel = dataChannelRef.current;
     if (!channel || channel.readyState !== 'open') {
       return;
     }
 
+    pendingAudioCountRef.current -= 1;
     debugLog('requestRealtimeResponse');
     channel.send(JSON.stringify({
       type: 'response.create',
@@ -352,9 +358,8 @@ function App() {
       }
 
       if (event.type === 'input_audio_buffer.committed') {
-        if (hasSpeechRef.current) {
-          requestRealtimeResponse();
-        }
+        pendingAudioCountRef.current += 1;
+        requestRealtimeResponse();
         return;
       }
 
@@ -388,21 +393,6 @@ function App() {
         return;
       }
 
-      if (event.type === 'response.text.done') {
-        const id = event.response_id || event.response?.id || 'default';
-        const textBlob = event.text
-          || extractOutputText(event.response?.output)
-          || partialResponsesRef.current[id];
-        delete partialResponsesRef.current[id];
-        if (hasSpeechRef.current) {
-          parseAndApplyContent(textBlob);
-        }
-        hasSpeechRef.current = false;
-        responseInFlightRef.current = false;
-        processedResponsesRef.current[id] = true;
-        return;
-      }
-
       if (event.type === 'response.done') {
         const id = event.response?.id || event.response_id || 'default';
         if (processedResponsesRef.current[id]) {
@@ -410,8 +400,10 @@ function App() {
           return;
         }
 
-        const textBlob = extractOutputText(event.response?.output)
-          || partialResponsesRef.current[id];
+        const responseOutput = event.response?.output || [];
+        const textBlob = responseOutput.length
+          ? extractOutputText(responseOutput)
+          : partialResponsesRef.current[id];
         delete partialResponsesRef.current[id];
 
         if (hasSpeechRef.current) {
@@ -419,6 +411,7 @@ function App() {
         }
         hasSpeechRef.current = false;
         responseInFlightRef.current = false;
+        requestRealtimeResponse();
         return;
       }
 
@@ -463,8 +456,12 @@ function App() {
       }
 
       if (event.type === 'response.error' || event.type === 'error') {
+        const message = event.error?.message || 'Realtime session error';
         responseInFlightRef.current = false;
-        throw new Error(event.error?.message || 'Realtime session error');
+        if (!message.toLowerCase().includes('already has an active response')) {
+          requestRealtimeResponse();
+        }
+        throw new Error(message);
       }
     } catch (err) {
       console.error('Realtime message error', err);
@@ -520,6 +517,7 @@ function App() {
     lastEnglishChunkRef.current = '';
     hasSpeechRef.current = false;
     responseInFlightRef.current = false;
+    pendingAudioCountRef.current = 0;
     processedItemsRef.current = {};
     processedResponsesRef.current = {};
     setIsListening(false);
