@@ -14,6 +14,8 @@ You are a bilingual speech-to-text assistant that ONLY listens passively and nev
 - Keep each output limited to the current utterance; do not repeat earlier speech.
 `;
 
+const debugLog = (...args) => console.log('[Realtime]', ...args);
+
 const decodePartialJsonString = (raw = '') => {
   try {
     return JSON.parse(`"${raw}"`);
@@ -122,6 +124,9 @@ function App() {
   const spanishContainerRef = useRef(null);
   const englishContainerRef = useRef(null);
   const partialResponsesRef = useRef({});
+  const processedResponsesRef = useRef({});
+  const processedItemsRef = useRef({});
+  const responseInFlightRef = useRef(false);
   const hasSpeechRef = useRef(false);
   const lastSpanishChunkRef = useRef('');
   const lastEnglishChunkRef = useRef('');
@@ -129,16 +134,22 @@ function App() {
   const sessionRefreshTimeoutRef = useRef(null);
 
   useEffect(() => {
+    debugLog('isListening ->', isListening);
     listeningRef.current = isListening;
   }, [isListening]);
 
   useEffect(() => {
+    debugLog('Status ->', status);
+  }, [status]);
+
+  useEffect(() => {
     if (error) {
-      console.log('[Realtime] error', error);
+      debugLog('Error ->', error);
     }
   }, [error]);
 
   const stopWaveform = useCallback(() => {
+    debugLog('Waveform stop requested');
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
@@ -157,6 +168,7 @@ function App() {
   }, []);
 
   const startWaveform = useCallback((stream) => {
+    debugLog('Waveform start', stream?.id);
     stopWaveform();
 
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -239,7 +251,8 @@ function App() {
     try {
       payload = await response.clone().json();
     } catch {
-      // ignore parse errors
+      const text = await response.text();
+      console.error('Non-JSON realtime session response', text);
     }
     if (!response.ok) {
       throw new Error(payload.error || 'Unable to fetch realtime session config');
@@ -248,6 +261,7 @@ function App() {
   }, []);
 
   const cleanupConnection = useCallback(() => {
+    debugLog('Cleaning up peer/data channels');
     if (dataChannelRef.current) {
       try {
         dataChannelRef.current.close();
@@ -268,6 +282,7 @@ function App() {
   }, []);
 
   const updateBilingualState = useCallback((payload) => {
+    debugLog('updateBilingualState', payload);
     const spanish = (payload.spanishText || payload.spanish || '').trim();
     const english = (payload.englishText || payload.english || '').trim();
 
@@ -306,7 +321,7 @@ function App() {
   }, [updateBilingualState]);
 
   const requestRealtimeResponse = useCallback(() => {
-    if (!listeningRef.current) {
+    if (!listeningRef.current || responseInFlightRef.current) {
       return;
     }
 
@@ -315,6 +330,7 @@ function App() {
       return;
     }
 
+    debugLog('requestRealtimeResponse');
     channel.send(JSON.stringify({
       type: 'response.create',
       response: {
@@ -322,16 +338,39 @@ function App() {
         instructions: `${BILINGUAL_PROMPT}\nAlways include both spanishText (ES-MX) and englishText (EN-US) even when translating.`,
       },
     }));
+    responseInFlightRef.current = true;
   }, []);
 
   const handleRealtimeMessage = useCallback((data) => {
     try {
       const event = JSON.parse(data);
+      debugLog('Realtime event', event.type, event);
 
-      if (event.type?.startsWith('input_audio_buffer.')) {
-        if (event.type === 'input_audio_buffer.speech_started'
-          || event.type === 'input_audio_buffer.committed') {
-          hasSpeechRef.current = true;
+      if (event.type === 'input_audio_buffer.speech_started') {
+        hasSpeechRef.current = true;
+        return;
+      }
+
+      if (event.type === 'input_audio_buffer.committed') {
+        if (hasSpeechRef.current) {
+          requestRealtimeResponse();
+        }
+        return;
+      }
+
+      if (event.type === 'response.content_part.added' && event.part) {
+        const id = event.response_id || event.response?.id || 'default';
+        const chunk = extractOutputText([{ content: [event.part] }]);
+        if (!chunk) {
+          return;
+        }
+        const partial = partialResponsesRef.current[id] || '';
+        const nextValue = partial + chunk;
+        partialResponsesRef.current[id] = nextValue;
+
+        const maybePayload = tryParseBilingualPayload(nextValue);
+        if (maybePayload && hasSpeechRef.current) {
+          updateBilingualState(maybePayload);
         }
         return;
       }
@@ -359,11 +398,72 @@ function App() {
           parseAndApplyContent(textBlob);
         }
         hasSpeechRef.current = false;
-        requestRealtimeResponse();
+        responseInFlightRef.current = false;
+        processedResponsesRef.current[id] = true;
+        return;
+      }
+
+      if (event.type === 'response.done') {
+        const id = event.response?.id || event.response_id || 'default';
+        if (processedResponsesRef.current[id]) {
+          delete processedResponsesRef.current[id];
+          return;
+        }
+
+        const textBlob = extractOutputText(event.response?.output)
+          || partialResponsesRef.current[id];
+        delete partialResponsesRef.current[id];
+
+        if (hasSpeechRef.current) {
+          parseAndApplyContent(textBlob);
+        }
+        hasSpeechRef.current = false;
+        responseInFlightRef.current = false;
+        return;
+      }
+
+      if (event.type === 'response.output_item.added') {
+        const item = event.item;
+        if (!item || (item.role && item.role !== 'assistant')) {
+          return;
+        }
+        const itemId = item.id || `${event.response_id || 'resp'}-${event.output_index}`;
+        if (itemId && processedItemsRef.current[itemId]) {
+          return;
+        }
+        if (itemId) {
+          processedItemsRef.current[itemId] = true;
+        }
+        const textBlob = extractOutputText([item]);
+        if (textBlob && hasSpeechRef.current) {
+          parseAndApplyContent(textBlob);
+          hasSpeechRef.current = false;
+        }
+        return;
+      }
+
+      if (event.type === 'conversation.item.created') {
+        const item = event.item;
+        if (!item || (item.role && item.role !== 'assistant')) {
+          return;
+        }
+        const itemId = item.id || event.event_id;
+        if (itemId && processedItemsRef.current[itemId]) {
+          return;
+        }
+        if (itemId) {
+          processedItemsRef.current[itemId] = true;
+        }
+        const textBlob = extractOutputText([item]);
+        if (textBlob && hasSpeechRef.current) {
+          parseAndApplyContent(textBlob);
+          hasSpeechRef.current = false;
+        }
         return;
       }
 
       if (event.type === 'response.error' || event.type === 'error') {
+        responseInFlightRef.current = false;
         throw new Error(event.error?.message || 'Realtime session error');
       }
     } catch (err) {
@@ -378,6 +478,7 @@ function App() {
       return;
     }
 
+    debugLog('sendSessionBootstrap');
     channel.send(JSON.stringify({
       type: 'session.update',
       session: {
@@ -400,11 +501,11 @@ function App() {
       },
     }));
 
-    requestRealtimeResponse();
     setStatus('Listening');
-  }, [requestRealtimeResponse]);
+  }, []);
 
   const stopListening = useCallback(() => {
+    debugLog('stopListening invoked');
     cleanupConnection();
     stopWaveform();
     clearSessionRefreshTimer();
@@ -418,6 +519,9 @@ function App() {
     lastSpanishChunkRef.current = '';
     lastEnglishChunkRef.current = '';
     hasSpeechRef.current = false;
+    responseInFlightRef.current = false;
+    processedItemsRef.current = {};
+    processedResponsesRef.current = {};
     setIsListening(false);
     setStatus('Stopped');
   }, [cleanupConnection, clearSessionRefreshTimer, stopWaveform]);
@@ -427,6 +531,7 @@ function App() {
       throw new Error('Missing audio stream for realtime connection');
     }
 
+    debugLog('connectWithSession', session.id);
     cleanupConnection();
     setStatus('Connecting to OpenAI…');
 
@@ -435,9 +540,11 @@ function App() {
 
     stream.getTracks().forEach((track) => {
       pc.addTrack(track, stream);
+      debugLog('Track added', track.kind, track.id);
     });
 
     pc.onconnectionstatechange = () => {
+      debugLog('Peer state', pc.connectionState);
       if (pc.connectionState === 'connected') {
         setStatus('Listening');
       }
@@ -451,17 +558,20 @@ function App() {
     dataChannelRef.current = dataChannel;
     dataChannel.onmessage = (event) => handleRealtimeMessage(event.data);
     dataChannel.onopen = () => {
+      debugLog('Data channel open');
       setStatus('Configuring session…');
       sendSessionBootstrap();
     };
     dataChannel.onclose = () => cleanupConnection();
 
     const offer = await pc.createOffer();
+    debugLog('Created offer');
     await pc.setLocalDescription(offer);
 
     const targetUrl = session.socket_url
       || `${(session.server_url || 'https://api.openai.com/v1/realtime').replace(/\/$/, '')}?model=${encodeURIComponent(session.model)}`;
 
+    debugLog('Posting offer', targetUrl);
     const sdpResponse = await fetch(targetUrl, {
       method: 'POST',
       headers: {
@@ -478,6 +588,7 @@ function App() {
 
     const answer = await sdpResponse.text();
     await pc.setRemoteDescription({ type: 'answer', sdp: answer });
+    debugLog('Received answer');
   }, [cleanupConnection, handleRealtimeMessage, sendSessionBootstrap, stopListening]);
 
   const refreshRealtimeSession = useCallback(async () => {
@@ -491,6 +602,7 @@ function App() {
     }
 
     try {
+      debugLog('Refreshing realtime session');
       setStatus('Refreshing session…');
       const session = await fetchRealtimeSession();
       await connectWithSession(session, stream);
@@ -515,6 +627,7 @@ function App() {
     hasSpeechRef.current = false;
 
     try {
+      debugLog('Starting listening');
       setStatus('Fetching session…');
       const session = await fetchRealtimeSession();
 
@@ -527,6 +640,7 @@ function App() {
       }
 
       setIsListening(true);
+      debugLog('Connecting session', session.id);
       await connectWithSession(session, stream);
       planSessionRefresh(session.expires_at, refreshRealtimeSession);
     } catch (err) {
