@@ -38,7 +38,7 @@ const tryParseBilingualPayload = (raw) => {
     try {
       return JSON.parse(candidate);
     } catch {
-      // fall through for partial JSON
+      // ignore parse errors for incomplete JSON chunks
     }
   }
 
@@ -91,48 +91,17 @@ function App() {
   const listeningRef = useRef(isListening);
   const sessionRefreshTimeoutRef = useRef(null);
 
-  const debugLog = useCallback((...args) => {
-    console.log('[Realtime]', ...args);
-  }, []);
-
   useEffect(() => {
     listeningRef.current = isListening;
-    debugLog('isListening changed →', isListening);
-  }, [debugLog, isListening]);
-
-  useEffect(() => {
-    debugLog('Status changed →', status);
-  }, [debugLog, status]);
+  }, [isListening]);
 
   useEffect(() => {
     if (error) {
-      debugLog('Error state updated →', error);
+      console.log('[Realtime] error', error);
     }
-  }, [debugLog, error]);
-
-  const scrollToBottom = useCallback((ref) => {
-    const el = ref.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, []);
-
-  useEffect(() => {
-    scrollToBottom(spanishContainerRef);
-    if (spanishText) {
-      debugLog('Spanish buffer updated', spanishText);
-    }
-  }, [debugLog, spanishText, scrollToBottom]);
-
-  useEffect(() => {
-    scrollToBottom(englishContainerRef);
-    if (englishText) {
-      debugLog('English buffer updated', englishText);
-    }
-  }, [debugLog, englishText, scrollToBottom]);
+  }, [error]);
 
   const stopWaveform = useCallback(() => {
-    debugLog('Stopping waveform');
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
@@ -148,15 +117,13 @@ function App() {
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-  }, [debugLog]);
+  }, []);
 
   const startWaveform = useCallback((stream) => {
-    debugLog('Starting waveform');
     stopWaveform();
 
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) {
-      debugLog('AudioContext unsupported');
       return;
     }
 
@@ -212,7 +179,7 @@ function App() {
     };
 
     draw();
-  }, [debugLog, stopWaveform]);
+  }, [stopWaveform]);
 
   const clearSessionRefreshTimer = useCallback(() => {
     if (sessionRefreshTimeoutRef.current) {
@@ -225,10 +192,7 @@ function App() {
     clearSessionRefreshTimer();
     const expiresMs = (expiresAtSeconds || 0) * 1000;
     const defaultDelay = 55 * 1000;
-    const delay = Math.max(
-      (expiresMs ? expiresMs - Date.now() - 5000 : defaultDelay),
-      15 * 1000,
-    );
+    const delay = Math.max((expiresMs ? expiresMs - Date.now() - 5000 : defaultDelay), 15 * 1000);
     sessionRefreshTimeoutRef.current = setTimeout(cb, delay);
   }, [clearSessionRefreshTimer]);
 
@@ -243,12 +207,10 @@ function App() {
     if (!response.ok) {
       throw new Error(payload.error || 'Unable to fetch realtime session config');
     }
-    debugLog('Session payload received', payload);
     return payload;
-  }, [debugLog]);
+  }, []);
 
   const cleanupConnection = useCallback(() => {
-    debugLog('Cleaning up peer/data channel');
     if (dataChannelRef.current) {
       try {
         dataChannelRef.current.close();
@@ -257,6 +219,7 @@ function App() {
       }
       dataChannelRef.current = null;
     }
+
     if (pcRef.current) {
       try {
         pcRef.current.close();
@@ -265,108 +228,9 @@ function App() {
       }
       pcRef.current = null;
     }
-  }, [debugLog]);
-
-  const connectWithSession = useCallback(async (session, stream, onMessage) => {
-    if (!stream) {
-      throw new Error('Missing audio stream for realtime connection');
-    }
-
-    cleanupConnection();
-    setStatus('Connecting to OpenAI…');
-
-    const pc = new RTCPeerConnection();
-    pcRef.current = pc;
-
-    stream.getTracks().forEach((track) => {
-      pc.addTrack(track, stream);
-      debugLog('Track added to connection', track.kind, track.id);
-    });
-
-    pc.onconnectionstatechange = () => {
-      debugLog('Peer connection state', pc.connectionState);
-      if (pc.connectionState === 'connected') {
-        setStatus('Listening');
-      }
-      if (['failed', 'disconnected'].includes(pc.connectionState)) {
-        setError('Realtime connection lost');
-        stopListening();
-      }
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      debugLog('ICE connection state', pc.iceConnectionState);
-    };
-
-    pc.onicecandidate = (event) => {
-      debugLog('ICE candidate', event.candidate?.type || null);
-    };
-
-    const dataChannel = pc.createDataChannel('oai-events');
-    dataChannelRef.current = dataChannel;
-    dataChannel.onmessage = (event) => onMessage(event.data);
-    dataChannel.onopen = () => {
-      debugLog('Data channel open');
-      setStatus('Configuring session…');
-      sendSessionBootstrap();
-    };
-    dataChannel.onclose = () => debugLog('Data channel closed');
-    dataChannel.onerror = (event) => debugLog('Data channel error', event);
-
-    const offer = await pc.createOffer();
-    debugLog('Created SDP offer');
-    await pc.setLocalDescription(offer);
-    debugLog('Set local description');
-
-    const targetUrl = session.socket_url
-      || `${(session.server_url || 'https://api.openai.com/v1/realtime').replace(/\/$/, '')}?model=${encodeURIComponent(session.model)}`;
-    debugLog('Posting offer to', targetUrl);
-
-    const sdpResponse = await fetch(targetUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/sdp',
-        Authorization: `Bearer ${session.client_secret}`,
-      },
-      body: offer.sdp,
-    });
-
-    if (!sdpResponse.ok) {
-      const failureText = await sdpResponse.text();
-      debugLog('Realtime offer failed', failureText);
-      throw new Error(failureText || 'Realtime server rejected the offer');
-    }
-
-    const answer = await sdpResponse.text();
-    await pc.setRemoteDescription({ type: 'answer', sdp: answer });
-    debugLog('Set remote description; awaiting connection');
-    setStatus('Listening');
-  }, [cleanupConnection, debugLog]);
-
-  const stopListening = useCallback(() => {
-    debugLog('stopListening() invoked');
-    cleanupConnection();
-    stopWaveform();
-    clearSessionRefreshTimer();
-
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      mediaStreamRef.current = null;
-    }
-
-    partialResponsesRef.current = {};
-    lastSpanishChunkRef.current = '';
-    lastEnglishChunkRef.current = '';
-    hasSpeechRef.current = false;
-    setIsListening(false);
-    setStatus('Stopped');
-  }, [cleanupConnection, clearSessionRefreshTimer, debugLog, stopWaveform]);
+  }, []);
 
   const updateBilingualState = useCallback((payload) => {
-    if (!payload) {
-      return;
-    }
-
     const spanish = (payload.spanishText || payload.spanish || '').trim();
     const english = (payload.englishText || payload.english || '').trim();
 
@@ -385,3 +249,304 @@ function App() {
     }
     if (english && english !== lastEnglishChunkRef.current) {
       lastEnglishChunkRef.current = english;
+      setEnglishText(english);
+      setEnglishTicker((tick) => tick + 1);
+    }
+  }, []);
+
+  const parseAndApplyContent = useCallback((textPayload) => {
+    if (!textPayload) {
+      return;
+    }
+
+    const parsed = typeof textPayload === 'string'
+      ? tryParseBilingualPayload(textPayload)
+      : textPayload;
+
+    if (parsed) {
+      updateBilingualState(parsed);
+    }
+  }, [updateBilingualState]);
+
+  const requestRealtimeResponse = useCallback(() => {
+    if (!listeningRef.current) {
+      return;
+    }
+
+    const channel = dataChannelRef.current;
+    if (!channel || channel.readyState !== 'open') {
+      return;
+    }
+
+    channel.send(JSON.stringify({
+      type: 'response.create',
+      response: { modalities: ['text'] },
+    }));
+  }, []);
+
+  const handleRealtimeMessage = useCallback((data) => {
+    try {
+      const event = JSON.parse(data);
+
+      if (event.type?.startsWith('input_audio_buffer.')) {
+        if (event.type === 'input_audio_buffer.speech_started'
+          || event.type === 'input_audio_buffer.committed') {
+          hasSpeechRef.current = true;
+        }
+        return;
+      }
+
+      if (event.type === 'response.text.delta') {
+        const id = event.response_id || event.response?.id || 'default';
+        const partial = partialResponsesRef.current[id] || '';
+        const nextValue = partial + (event.delta || '');
+        partialResponsesRef.current[id] = nextValue;
+
+        const maybePayload = tryParseBilingualPayload(nextValue);
+        if (maybePayload && hasSpeechRef.current) {
+          updateBilingualState(maybePayload);
+        }
+        return;
+      }
+
+      if (event.type === 'response.text.done') {
+        const id = event.response_id || event.response?.id || 'default';
+        const textBlob = event.text
+          || extractOutputText(event.response?.output)
+          || partialResponsesRef.current[id];
+        delete partialResponsesRef.current[id];
+        if (hasSpeechRef.current) {
+          parseAndApplyContent(textBlob);
+        }
+        hasSpeechRef.current = false;
+        requestRealtimeResponse();
+        return;
+      }
+
+      if (event.type === 'response.error' || event.type === 'error') {
+        throw new Error(event.error?.message || 'Realtime session error');
+      }
+    } catch (err) {
+      console.error('Realtime message error', err);
+      setError(err.message || 'Could not parse realtime message');
+    }
+  }, [parseAndApplyContent, requestRealtimeResponse, updateBilingualState]);
+
+  const sendSessionBootstrap = useCallback(() => {
+    const channel = dataChannelRef.current;
+    if (!channel || channel.readyState !== 'open') {
+      return;
+    }
+
+    channel.send(JSON.stringify({
+      type: 'session.update',
+      session: {
+        modalities: ['text'],
+        instructions: BILINGUAL_PROMPT,
+      },
+    }));
+
+    requestRealtimeResponse();
+    setStatus('Listening');
+  }, [requestRealtimeResponse]);
+
+  const stopListening = useCallback(() => {
+    cleanupConnection();
+    stopWaveform();
+    clearSessionRefreshTimer();
+
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+
+    partialResponsesRef.current = {};
+    lastSpanishChunkRef.current = '';
+    lastEnglishChunkRef.current = '';
+    hasSpeechRef.current = false;
+    setIsListening(false);
+    setStatus('Stopped');
+  }, [cleanupConnection, clearSessionRefreshTimer, stopWaveform]);
+
+  const connectWithSession = useCallback(async (session, stream) => {
+    if (!stream) {
+      throw new Error('Missing audio stream for realtime connection');
+    }
+
+    cleanupConnection();
+    setStatus('Connecting to OpenAI…');
+
+    const pc = new RTCPeerConnection();
+    pcRef.current = pc;
+
+    stream.getTracks().forEach((track) => {
+      pc.addTrack(track, stream);
+    });
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        setStatus('Listening');
+      }
+      if (['failed', 'disconnected'].includes(pc.connectionState)) {
+        setError('Realtime connection lost');
+        stopListening();
+      }
+    };
+
+    const dataChannel = pc.createDataChannel('oai-events');
+    dataChannelRef.current = dataChannel;
+    dataChannel.onmessage = (event) => handleRealtimeMessage(event.data);
+    dataChannel.onopen = () => {
+      setStatus('Configuring session…');
+      sendSessionBootstrap();
+    };
+    dataChannel.onclose = () => cleanupConnection();
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    const targetUrl = session.socket_url
+      || `${(session.server_url || 'https://api.openai.com/v1/realtime').replace(/\/$/, '')}?model=${encodeURIComponent(session.model)}`;
+
+    const sdpResponse = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/sdp',
+        Authorization: `Bearer ${session.client_secret}`,
+      },
+      body: offer.sdp,
+    });
+
+    if (!sdpResponse.ok) {
+      const failureText = await sdpResponse.text();
+      throw new Error(failureText || 'Realtime server rejected the offer');
+    }
+
+    const answer = await sdpResponse.text();
+    await pc.setRemoteDescription({ type: 'answer', sdp: answer });
+  }, [cleanupConnection, handleRealtimeMessage, sendSessionBootstrap, stopListening]);
+
+  const refreshRealtimeSession = useCallback(async () => {
+    if (!listeningRef.current) {
+      return;
+    }
+
+    const stream = mediaStreamRef.current;
+    if (!stream) {
+      return;
+    }
+
+    try {
+      setStatus('Refreshing session…');
+      const session = await fetchRealtimeSession();
+      await connectWithSession(session, stream);
+      hasSpeechRef.current = false;
+      planSessionRefresh(session.expires_at, refreshRealtimeSession);
+      setStatus('Listening');
+    } catch (err) {
+      console.error('Failed to refresh realtime session', err);
+      setError('Realtime session expired. Please restart listening.');
+      stopListening();
+    }
+  }, [connectWithSession, fetchRealtimeSession, planSessionRefresh, stopListening]);
+
+  const startListening = useCallback(async () => {
+    if (isListening) {
+      return;
+    }
+
+    setError('');
+    setSpanishText('');
+    setEnglishText('');
+    hasSpeechRef.current = false;
+
+    try {
+      setStatus('Fetching session…');
+      const session = await fetchRealtimeSession();
+
+      setStatus('Requesting microphone access…');
+      let stream = mediaStreamRef.current;
+      if (!stream) {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = stream;
+        startWaveform(stream);
+      }
+
+      setIsListening(true);
+      await connectWithSession(session, stream);
+      planSessionRefresh(session.expires_at, refreshRealtimeSession);
+    } catch (err) {
+      console.error('Failed to start listening', err);
+      setError(err.message || 'Failed to start listening');
+      stopListening();
+    }
+  }, [connectWithSession, fetchRealtimeSession, isListening, planSessionRefresh, refreshRealtimeSession, startWaveform, stopListening]);
+
+  useEffect(() => () => {
+    stopListening();
+  }, [stopListening]);
+
+  return (
+    <div className="app-shell">
+      <header className="app-header">
+        <div>
+          <p className="eyebrow">OpenAI Realtime demo</p>
+          <h1>Bilingual Live Captions</h1>
+          <p className="subhead">
+            Streaming Spanish ↔ English subtitles powered by OpenAI Realtime.
+          </p>
+        </div>
+        <div className="controls">
+          <div className={`status-pill ${isListening ? 'active' : ''}`}>
+            {isListening ? 'Listening…' : 'Stopped'}
+          </div>
+          <button
+            type="button"
+            className={`cta ${isListening ? 'stop' : 'start'}`}
+            onClick={isListening ? stopListening : startListening}
+          >
+            {isListening ? 'Stop' : 'Start Listening'}
+          </button>
+        </div>
+      </header>
+
+      <main className="caption-grid">
+        <section className="text-panel">
+          <div className="panel-header">Español (ES-MX)</div>
+          <div className="panel-body ticker" key={spanishTicker} ref={spanishContainerRef}>
+            {spanishText ? (
+              <span className="caption-text">{spanishText}</span>
+            ) : (
+              <span className="placeholder">Habla para ver subtítulos…</span>
+            )}
+          </div>
+        </section>
+
+        <section className="waveform-panel">
+          <div className="panel-header">Mic waveform</div>
+          <div className="waveform-body">
+            <canvas ref={canvasRef} />
+          </div>
+        </section>
+
+        <section className="text-panel">
+          <div className="panel-header">English (EN-US)</div>
+          <div className="panel-body ticker" key={englishTicker} ref={englishContainerRef}>
+            {englishText ? (
+              <span className="caption-text">{englishText}</span>
+            ) : (
+              <span className="placeholder">Speak to begin translation…</span>
+            )}
+          </div>
+        </section>
+      </main>
+
+      <footer className="app-footer">
+        <span>{status}</span>
+        {error && <span className="error-text">{error}</span>}
+      </footer>
+    </div>
+  );
+}
+
+export default App;
