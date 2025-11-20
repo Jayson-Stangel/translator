@@ -5,12 +5,12 @@ const BILINGUAL_PROMPT = `
 You are a bilingual speech-to-text assistant that ONLY listens passively and never converses.
 - Task: hear microphone audio, transcribe it, translate it. Output JSON only.
 - JSON schema: {"spanishText":"","englishText":"","detectedLanguage":"","partial":boolean}.
-- spanishText = ES-MX text of what was actually spoken. If source was Spanish, transcribe; if English, translate. Never invent words.
-- englishText = EN-US text of the same utterance. If source was English, copy it verbatim; if Spanish, translate.
+- spanishText = ES-MX rendering of the utterance. If the speaker used Spanish, transcribe; if the speaker used English (or anything else), translate it into natural ES-MX. Never invent words beyond the user's content.
+- englishText = EN-US rendering of the same utterance. If the speaker used English, copy verbatim; if the speaker used Spanish, translate into EN-US.
 - detectedLanguage = IETF code of spoken language ("es", "en").
 - partial = true while an utterance is in progress, false when it is complete.
 - Absolutely never ask questions, never offer help, never reply in your own words. You are NOT a chatbot.
-- If there is silence or uncertainty, emit empty strings with partial:false.
+- If there is silence or uncertainty, emit {"spanishText":"","englishText":"","detectedLanguage":"","partial":false}.
 - Keep each output limited to the current utterance; do not repeat earlier speech.
 `;
 
@@ -63,8 +63,45 @@ const tryParseBilingualPayload = (raw) => {
     };
   }
 
-  return null;
+  const lines = trimmed.split(/\n|;/).map((line) => line.trim()).filter(Boolean);
+  let spanishText = '';
+  let englishText = '';
+  lines.forEach((line) => {
+    const lower = line.toLowerCase();
+    if (lower.startsWith('spanish')) {
+      spanishText = line.split(':').slice(1).join(':').trim();
+    } else if (lower.startsWith('english')) {
+      englishText = line.split(':').slice(1).join(':').trim();
+    }
+  });
+
+  if (!spanishText && !englishText) {
+    return null;
+  }
+
+  return {
+    spanishText: spanishText || englishText,
+    englishText: englishText || spanishText,
+    detectedLanguage: '',
+  };
 };
+
+const extractOutputText = (output = []) => output
+  .map((item) => (item.content || [])
+    .map((content) => {
+      if (typeof content?.text === 'string') {
+        return content.text;
+      }
+      if (content?.type === 'output_text' && typeof content?.text === 'string') {
+        return content.text;
+      }
+      if (typeof content?.value === 'string') {
+        return content.value;
+      }
+      return '';
+    })
+    .join(''))
+  .join('\n');
 
 function App() {
   const [spanishText, setSpanishText] = useState('');
@@ -280,7 +317,10 @@ function App() {
 
     channel.send(JSON.stringify({
       type: 'response.create',
-      response: { modalities: ['text'] },
+      response: {
+        modalities: ['text'],
+        instructions: `${BILINGUAL_PROMPT}\nAlways include both spanishText (ES-MX) and englishText (EN-US) even when translating.`,
+      },
     }));
   }, []);
 
@@ -343,6 +383,20 @@ function App() {
       session: {
         modalities: ['text'],
         instructions: BILINGUAL_PROMPT,
+      },
+    }));
+
+    channel.send(JSON.stringify({
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'system',
+        content: [
+          {
+            type: 'input_text',
+            text: 'Always listen silently and return JSON like {"spanishText":"","englishText":"","detectedLanguage":"","partial":boolean}. spanishText must be ES-MX, englishText must be EN-US, even if you must translate. Never respond conversationally.',
+          },
+        ],
       },
     }));
 
