@@ -113,6 +113,9 @@ function App() {
   const [isListening, setIsListening] = useState(false);
   const [spanishTicker, setSpanishTicker] = useState(0);
   const [englishTicker, setEnglishTicker] = useState(0);
+  const [transcriptText, setTranscriptText] = useState('');
+  const [rawEvents, setRawEvents] = useState([]);
+  const [rawPanelCollapsed, setRawPanelCollapsed] = useState(true);
 
   const pcRef = useRef(null);
   const dataChannelRef = useRef(null);
